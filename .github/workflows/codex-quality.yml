@@ -1,0 +1,88 @@
+# Managed by Codex quality-gate. No deployment credentials required.
+name: Codex quality gate
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: ["master"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: codex-quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Codex / test inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check changes and detect removed regression tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+          base = os.environ.get('BASE_SHA')
+          if not base or not base.strip('0'):
+              base = 'HEAD^' if git('rev-list', '--parents', '-n', '1', 'HEAD').split()[1:] else 'HEAD'
+          def inventory(ref):
+              files = git('ls-tree', '-rz', '--name-only', ref).decode('utf-8', 'surrogateescape').split('\0')
+              return {f for f in files if 'node_modules/' not in f and
+                      re.search(r'(?:_test\.rb|_spec\.rb|(?:^|/)test_[^/]+\.py|_test\.(py|go)|\.(test|spec)\.[cm]?[jt]sx?)$', f)}
+          old, new = inventory(base), inventory('HEAD')
+          print(f'Regression test files: {len(old)} before, {len(new)} now')
+          if old - new:
+              for path in sorted(old - new):
+                  print('Removed test path:', ascii(path))
+              raise SystemExit('Test files disappeared. Verify replacements and update the inventory policy explicitly.')
+          if not new:
+              print('::warning::No recognized test files. This inventory is not a functional test.')
+          PY
+  verify:
+    name: Codex / verify
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973
+        with:
+          ruby-version: '2.6.5'
+      - name: Check syntax of tracked Ruby files
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r -d '' file; do
+            ruby -c "./$file"
+            count=$((count + 1))
+          done < <(git ls-files -z -- '*.rb' '*.rake' 'Gemfile' 'Rakefile' 'config.ru')
+          if [ "$count" -eq 0 ]; then
+            echo 'No tracked Ruby files found' >&2
+            exit 1
+          fi
+          echo "Checked syntax of $count tracked Ruby files; no application tests were run."
+  required:
+    name: Codex / quality gate
+    if: always()
+    needs: [guard, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all results
+        env:
+          INVENTORY: ${{ needs.guard.result }}
+          VERIFY: ${{ needs.verify.result }}
+        run: |
+          test "$INVENTORY" = success && test "$VERIFY" = success
